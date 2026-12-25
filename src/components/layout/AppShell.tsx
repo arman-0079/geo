@@ -5,6 +5,7 @@ import {
   Bell,
   ChevronLeft,
   ChevronRight,
+  Compass,
   Globe,
   HardDrive,
   LayoutDashboard,
@@ -32,6 +33,7 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Overview', Icon: LayoutDashboard },
+  { id: 'browser', label: 'Browser', Icon: Compass },
   { id: 'spaces', label: 'My Spaces', Icon: Layers },
   { id: 'apps', label: 'App Library', Icon: AppWindow },
   { id: 'region', label: 'Region & Geo', Icon: Globe },
@@ -43,14 +45,15 @@ const NAV_ITEMS: NavItem[] = [
 
 const MOBILE_BOTTOM_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Overview', Icon: LayoutDashboard },
+  { id: 'browser', label: 'Browser', Icon: Compass },
   { id: 'spaces', label: 'Spaces', Icon: Layers },
   { id: 'apps', label: 'Apps', Icon: AppWindow },
-  { id: 'region', label: 'Region', Icon: Globe },
   { id: 'settings', label: 'Settings', Icon: Settings },
 ];
 
 const PAGE_TITLES: Record<PageRoute, string> = {
   overview: 'Overview',
+  browser: 'Browser',
   spaces: 'My Spaces',
   'space-detail': 'Space Workspace',
   apps: 'App Library',

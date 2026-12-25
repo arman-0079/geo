@@ -100,3 +100,59 @@ export function extractYouTubeIdFromInput(input: string): string | null {
   }
   return null;
 }
+
+const SITE_SHORTCUTS: Record<string, { url: string; title: string }> = {
+  youtube: { url: 'https://www.youtube.com/', title: 'YouTube' },
+  yt: { url: 'https://www.youtube.com/', title: 'YouTube' },
+  google: { url: 'https://www.google.com/', title: 'Google' },
+  wiki: { url: 'https://en.wikipedia.org/', title: 'Wikipedia' },
+  wikipedia: { url: 'https://en.wikipedia.org/', title: 'Wikipedia' },
+  github: { url: 'https://github.com/', title: 'GitHub' },
+  gh: { url: 'https://github.com/', title: 'GitHub' },
+  hn: { url: 'https://news.ycombinator.com/', title: 'Hacker News' },
+  hackernews: { url: 'https://news.ycombinator.com/', title: 'Hacker News' },
+  bbc: { url: 'https://www.bbc.com/news', title: 'BBC News' },
+  reddit: { url: 'https://www.reddit.com/', title: 'Reddit' },
+  spotify: { url: 'https://open.spotify.com/', title: 'Spotify' },
+  mdn: { url: 'https://developer.mozilla.org/', title: 'MDN Web Docs' },
+  stackoverflow: { url: 'https://stackoverflow.com/', title: 'Stack Overflow' },
+  amazon: { url: 'https://www.amazon.com/', title: 'Amazon' },
+  instagram: { url: 'https://www.instagram.com/', title: 'Instagram' },
+  facebook: { url: 'https://www.facebook.com/', title: 'Facebook' },
+  linkedin: { url: 'https://www.linkedin.com/', title: 'LinkedIn' },
+  x: { url: 'https://x.com/', title: 'X' },
+  twitter: { url: 'https://x.com/', title: 'X' },
+  netflix: { url: 'https://www.netflix.com/', title: 'Netflix' },
+};
+
+export type OmniboxResolution =
+  | { kind: 'url'; url: string; title?: string }
+  | { kind: 'search'; query: string }
+  | { kind: 'empty' };
+
+export function resolveOmniboxInput(raw: string): OmniboxResolution {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: 'empty' };
+
+  const lower = trimmed.toLowerCase();
+  if (SITE_SHORTCUTS[lower]) {
+    return {
+      kind: 'url',
+      url: SITE_SHORTCUTS[lower].url,
+      title: SITE_SHORTCUTS[lower].title,
+    };
+  }
+
+  // Explicit scheme (let validateHttpsUrl handle blocking unsafe schemes)
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || /^(javascript|data|file|vbscript):/i.test(trimmed)) {
+    return { kind: 'url', url: trimmed };
+  }
+
+  // Bare domain (e.g. bbc.com, en.wikipedia.org/wiki/India) without spaces
+  if (!/\s/.test(trimmed) && /^[a-z0-9-]+(\.[a-z0-9-]+)+([/:?#].*)?$/i.test(trimmed)) {
+    return { kind: 'url', url: `https://${trimmed}` };
+  }
+
+  // Otherwise treat as a search query
+  return { kind: 'search', query: trimmed };
+}

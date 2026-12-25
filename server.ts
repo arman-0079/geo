@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import path from 'node:path';
@@ -145,7 +146,7 @@ async function assertSafePublicHttpsUrl(rawUrl: string): Promise<URL> {
 
 async function safeFetchHttps(
   initialUrl: string,
-  options: { method?: 'GET' | 'HEAD'; acceptLanguage?: string; accept?: string } = {}
+  options: { method?: 'GET' | 'HEAD'; acceptLanguage?: string; accept?: string; userAgent?: string } = {}
 ): Promise<{ response: globalThis.Response; finalUrl: string }> {
   let currentUrl = initialUrl;
   const method = options.method || 'GET';
@@ -162,7 +163,7 @@ async function safeFetchHttps(
         redirect: 'manual',
         signal: controller.signal,
         headers: {
-          'User-Agent': USER_AGENT,
+          'User-Agent': options.userAgent || USER_AGENT,
           Accept: options.accept || 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': options.acceptLanguage || 'en-US,en;q=0.9',
         },
@@ -799,14 +800,21 @@ async function startServer() {
       .replace(/'/g, '&#39;');
   }
 
-  function applyProxyCspHeaders(res: Response) {
+  function safeBridgeToken(raw: string | undefined): string {
+    if (!raw) return '';
+    const cleaned = raw.trim();
+    return /^[a-zA-Z0-9_-]{8,48}$/.test(cleaned) ? cleaned : '';
+  }
+
+  function applyProxyCspHeaders(res: Response, nonce?: string) {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cache-Control', 'no-store');
+    const scriptDirective = nonce ? `script-src 'nonce-${nonce}';` : "script-src 'none';";
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'none'; style-src 'unsafe-inline' https:; img-src https: data:; font-src https: data:; media-src https:; frame-src https://www.youtube-nocookie.com https://player.vimeo.com https://open.spotify.com https://www.dailymotion.com; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+      `default-src 'none'; style-src 'unsafe-inline' https:; img-src https: data:; font-src https: data:; media-src https:; frame-src https://www.youtube-nocookie.com https://player.vimeo.com https://open.spotify.com https://www.dailymotion.com; ${scriptDirective} object-src 'none'; base-uri 'none'; form-action 'none';`
     );
   }
 
@@ -856,7 +864,7 @@ async function startServer() {
       .replace(/\s+crossorigin(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?/gi, '');
   }
 
-  function rewriteProxyHtml(html: string, finalUrl: string, hl: string): string {
+  function rewriteProxyHtml(html: string, finalUrl: string, hl: string, bridgeToken: string, nonce: string): string {
     const hasPasswordInput = /<input\b[^>]*\btype\s*=\s*(?:"password"|'password'|password)\b/i.test(html);
 
     let out = html;
@@ -961,7 +969,8 @@ async function startServer() {
         cleaned = cleaned.replace(/\bhref\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, '');
         return `<a${cleaned}>`;
       }
-      const proxied = `/api/browser/proxy?url=${encodeURIComponent(absHref)}&hl=${encodeURIComponent(hl)}`;
+      const btParam = bridgeToken ? `&bt=${encodeURIComponent(bridgeToken)}` : '';
+      const proxied = `/api/browser/proxy?url=${encodeURIComponent(absHref)}&hl=${encodeURIComponent(hl)}${btParam}`;
       cleaned = cleaned
         .replace(/\bhref\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, `href="${escapeHtmlText(proxied)}"`)
         .replace(/\btarget\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '');
@@ -997,6 +1006,17 @@ async function startServer() {
       }
     }
 
+    if (bridgeToken && nonce) {
+      const safeJsonUrl = JSON.stringify(finalUrl).replace(/</g, '\\u003c');
+      const safeJsonBt = JSON.stringify(bridgeToken).replace(/</g, '\\u003c');
+      const bridgeScript = `<script nonce="${escapeHtmlText(nonce)}">try{window.parent.postMessage({type:"geospace:proxy-nav",bt:${safeJsonBt},url:${safeJsonUrl},title:(document.title||"").slice(0,120)},"*");}catch(e){}</script>`;
+      if (/<\/body>/i.test(out)) {
+        out = out.replace(/<\/body>/i, `${bridgeScript}</body>`);
+      } else {
+        out += bridgeScript;
+      }
+    }
+
     return out;
   }
 
@@ -1004,8 +1024,10 @@ async function startServer() {
     if (!checkRateLimit(req, res)) return;
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const hl = safeHlParam(typeof req.query.hl === 'string' ? req.query.hl : undefined);
+    const bridgeToken = safeBridgeToken(typeof req.query.bt === 'string' ? req.query.bt : undefined);
+    const nonce = bridgeToken ? crypto.randomBytes(16).toString('base64') : '';
 
-    applyProxyCspHeaders(res);
+    applyProxyCspHeaders(res, nonce || undefined);
 
     if (!rawUrl) {
       res.status(400).send(renderSandboxNoticePage('Missing URL', 'Provide an HTTPS website URL to preview in the sandbox proxy.'));
@@ -1015,8 +1037,11 @@ async function startServer() {
     // Direct official privacy-enhanced embed for YouTube video links
     const ytId = extractYouTubeVideoId(rawUrl);
     if (ytId) {
+      const bridge = bridgeToken && nonce
+        ? `<script nonce="${escapeHtmlText(nonce)}">try{window.parent.postMessage({type:"geospace:proxy-nav",bt:${JSON.stringify(bridgeToken)},url:${JSON.stringify(`https://www.youtube.com/watch?v=${ytId}`)},title:"YouTube Video"},"*");}catch(e){}</script>`
+        : '';
       res.send(
-        `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>YouTube Player</title></head><body style="margin:0;background:#000;height:100vh;overflow:hidden;"><iframe src="https://www.youtube-nocookie.com/embed/${escapeHtmlText(ytId)}?rel=0" style="width:100%;height:100%;border:0;" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe></body></html>`
+        `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>YouTube Player</title></head><body style="margin:0;background:#000;height:100vh;overflow:hidden;"><iframe src="https://www.youtube-nocookie.com/embed/${escapeHtmlText(ytId)}?rel=0" style="width:100%;height:100%;border:0;" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe>${bridge}</body></html>`
       );
       return;
     }
@@ -1041,7 +1066,7 @@ async function startServer() {
       }
 
       const html = await readBodyWithLimit(response, MAX_HTML_BYTES);
-      const rewritten = rewriteProxyHtml(html, finalUrl, hl);
+      const rewritten = rewriteProxyHtml(html, finalUrl, hl, bridgeToken, nonce);
       res.status(200).send(rewritten);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to load website inside the sandbox proxy.';
@@ -1052,6 +1077,65 @@ async function startServer() {
           resolveSafeHttpsHref(rawUrl, rawUrl) || undefined
         )
       );
+    }
+  });
+
+  // 5. Regional Wikipedia search for built-in browser omnibox queries (strictly allowlisted *.wikipedia.org)
+  app.get('/api/browser/wiki-search', async (req, res) => {
+    if (!checkRateLimit(req, res)) return;
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
+    const hl = safeHlParam(typeof req.query.hl === 'string' ? req.query.hl : undefined);
+    const langBase = hl.split('-')[0].toLowerCase();
+    const wikiLang = /^[a-z]{2}$/.test(langBase) ? langBase : 'en';
+
+    if (!rawQuery) {
+      res.json({ query: '', lang: wikiLang, results: [] });
+      return;
+    }
+
+    const apiUrl = new URL(`https://${wikiLang}.wikipedia.org/w/api.php`);
+    apiUrl.searchParams.set('action', 'query');
+    apiUrl.searchParams.set('list', 'search');
+    apiUrl.searchParams.set('srsearch', rawQuery);
+    apiUrl.searchParams.set('srlimit', '8');
+    apiUrl.searchParams.set('format', 'json');
+    apiUrl.searchParams.set('utf8', '1');
+
+    try {
+      const { response } = await safeFetchHttps(apiUrl.toString(), {
+        method: 'GET',
+        accept: 'application/json',
+        acceptLanguage: parseAcceptLanguage(hl),
+        userAgent: 'GeoSpaceBrowser/1.0 (https://localhost)',
+      });
+      if (!response.ok || !(response.headers.get('content-type') || '').includes('json')) {
+        await response.body?.cancel().catch(() => {});
+        res.status(502).json({ error: 'Wikipedia search is temporarily unavailable.', results: [] });
+        return;
+      }
+      const text = await readBodyWithLimit(response, 512 * 1024);
+      const parsed = JSON.parse(text) as {
+        query?: {
+          search?: Array<{ pageid?: number; title?: string; snippet?: string }>;
+        };
+      };
+
+      const results = (parsed.query?.search || [])
+        .filter((item) => typeof item.title === 'string' && item.title.trim())
+        .map((item) => {
+          const title = String(item.title).trim();
+          const cleanSnippet = stripTags(String(item.snippet || '')).slice(0, 200);
+          return {
+            title,
+            snippet: cleanSnippet,
+            url: `https://${wikiLang}.wikipedia.org/wiki/${encodeURIComponent(title.replace(/\s+/g, '_'))}`,
+          };
+        });
+
+      res.json({ query: rawQuery, lang: wikiLang, results });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to search Wikipedia right now.';
+      res.status(502).json({ error: message, results: [] });
     }
   });
 

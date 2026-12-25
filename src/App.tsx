@@ -10,6 +10,7 @@ import { SpacesPage } from './components/spaces/SpacesPage';
 import { SpaceDetailPage } from './components/spaces/SpaceDetailPage';
 import { SpaceCreationWizard } from './components/spaces/SpaceCreationWizard';
 import { AppLibraryPage } from './components/apps/AppLibraryPage';
+import { BuiltInBrowserPage } from './components/apps/BuiltInBrowserPage';
 import { ImmersiveAppWindow } from './components/apps/ImmersiveAppWindow';
 import { RegionGeoPage } from './components/region/RegionGeoPage';
 import { NetworkVpnPage } from './components/network/NetworkVpnPage';
@@ -149,6 +150,8 @@ function GeoSpaceApp() {
     switch (route) {
       case 'overview':
         return <OverviewPage />;
+      case 'browser':
+        return <BuiltInBrowserPage />;
       case 'spaces':
         return <SpacesPage />;
       case 'space-detail':

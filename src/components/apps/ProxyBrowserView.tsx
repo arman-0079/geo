@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -8,7 +8,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
-import { extractDomain } from '../../lib/validation';
+import { extractDomain, validateHttpsUrl } from '../../lib/validation';
 import { fetchJsonSafely } from '../../lib/browserApi';
 
 interface ProxyBrowserViewProps {
@@ -16,9 +16,16 @@ interface ProxyBrowserViewProps {
   locale: string;
   blockReason?: string | null;
   reloadNonce?: number;
+  onProxiedNavigate?: (nextUrl: string, title?: string) => void;
   onSwitchToReader: () => void;
   onSwitchToLiveFrame: () => void;
   onExternalLaunch: (url: string) => void;
+}
+
+function createBridgeToken(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export function ProxyBrowserView({
@@ -26,22 +33,61 @@ export function ProxyBrowserView({
   locale,
   blockReason,
   reloadNonce = 0,
+  onProxiedNavigate,
   onSwitchToReader,
   onSwitchToLiveFrame,
   onExternalLaunch,
 }: ProxyBrowserViewProps) {
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const lastNavigatedFromIframeRef = useRef<string | null>(null);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const [backendStatus, setBackendStatus] = useState<'checking' | 'ready' | 'unavailable'>('checking');
   const [localReload, setLocalReload] = useState(0);
+  const [activeIframeUrl, setActiveIframeUrl] = useState(url);
+  const [activeReloadToken, setActiveReloadToken] = useState(reloadNonce);
+
+  const bridgeToken = useMemo(() => createBridgeToken(), []);
+
+  // Only swap the iframe src when navigation came from the parent (address bar/back/forward/reload),
+  // NOT when the iframe itself already navigated via an in-page link click.
+  useEffect(() => {
+    if (lastNavigatedFromIframeRef.current === url && activeReloadToken === reloadNonce) {
+      return;
+    }
+    lastNavigatedFromIframeRef.current = null;
+    setActiveIframeUrl(url);
+    setActiveReloadToken(reloadNonce);
+    setIframeLoaded(false);
+  }, [url, reloadNonce, activeReloadToken]);
 
   const domain = extractDomain(url);
-  const effectiveKey = `${url}-${locale}-${reloadNonce}-${localReload}`;
-  const proxySrc = `/api/browser/proxy?url=${encodeURIComponent(url)}&hl=${encodeURIComponent(locale)}&_r=${reloadNonce + localReload}`;
+  const iframeKey = `${activeIframeUrl}-${locale}-${activeReloadToken}-${localReload}`;
+  const proxySrc = `/api/browser/proxy?url=${encodeURIComponent(activeIframeUrl)}&hl=${encodeURIComponent(locale)}&bt=${encodeURIComponent(bridgeToken)}&_r=${activeReloadToken + localReload}`;
+
+  // Listen for URL/title updates from the server-nonced bridge inside the opaque sandbox iframe
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
+      const payload = event.data as { type?: unknown; bt?: unknown; url?: unknown; title?: unknown } | null;
+      if (!payload || payload.type !== 'geospace:proxy-nav') return;
+      if (payload.bt !== bridgeToken) return;
+      if (typeof payload.url !== 'string') return;
+      const check = validateHttpsUrl(payload.url);
+      if (!check.valid || !check.normalizedUrl) return;
+
+      const title = typeof payload.title === 'string' ? payload.title.trim().slice(0, 120) : undefined;
+      lastNavigatedFromIframeRef.current = check.normalizedUrl;
+      setIframeLoaded(true);
+      onProxiedNavigate?.(check.normalizedUrl, title);
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [bridgeToken, onProxiedNavigate]);
 
   useEffect(() => {
     const controller = new AbortController();
     setBackendStatus('checking');
-    setIframeLoaded(false);
 
     const checkBackend = async () => {
       try {
@@ -59,13 +105,13 @@ export function ProxyBrowserView({
 
     void checkBackend();
     return () => controller.abort();
-  }, [url, reloadNonce, localReload]);
+  }, [activeReloadToken, localReload]);
 
   useEffect(() => {
     if (backendStatus !== 'ready' || iframeLoaded) return;
     const timer = setTimeout(() => setIframeLoaded(true), 6000);
     return () => clearTimeout(timer);
-  }, [backendStatus, iframeLoaded, effectiveKey]);
+  }, [backendStatus, iframeLoaded, iframeKey]);
 
   if (backendStatus === 'checking') {
     return (
@@ -115,13 +161,13 @@ export function ProxyBrowserView({
   return (
     <div className="flex-1 flex flex-col min-h-0 relative bg-[var(--bg-main)]">
       {/* Slim sandbox proxy banner */}
-      <div className="px-3 sm:px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+      <div className="px-3 sm:px-4 py-1.5 bg-[var(--bg-secondary)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
         <div className="flex items-center gap-2 text-[var(--text-secondary)] min-w-0">
           <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent-emerald)] shrink-0" />
           <span className="truncate">
             <strong className="text-[var(--text-primary)]">Sandbox Proxy</strong>
             {blockReason ? ` · ${blockReason}` : ''}
-            {' · '}Scripts &amp; logins isolated for safety
+            {' · '}Remote scripts &amp; logins isolated
           </span>
         </div>
         <div className="flex items-center gap-3 shrink-0">
@@ -131,11 +177,13 @@ export function ProxyBrowserView({
             className="inline-flex items-center gap-1 text-[var(--accent-cyan)] hover:underline whitespace-nowrap"
           >
             <BookOpen className="w-3 h-3" />
-            Reader View
+            Reader
           </button>
           <button
             type="button"
             onClick={() => {
+              lastNavigatedFromIframeRef.current = null;
+              setActiveIframeUrl(url);
               setIframeLoaded(false);
               setLocalReload((n) => n + 1);
             }}
@@ -159,18 +207,20 @@ export function ProxyBrowserView({
 
       {/* Loading overlay */}
       {!iframeLoaded && (
-        <div className="absolute inset-x-0 top-10 bottom-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-[var(--bg-main)]/85 backdrop-blur-sm text-[var(--text-secondary)] pointer-events-none">
+        <div className="absolute inset-x-0 top-9 bottom-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-[var(--bg-main)]/85 backdrop-blur-sm text-[var(--text-secondary)] pointer-events-none">
           <Loader2 className="w-5 h-5 animate-spin text-[var(--accent-blue)]" />
           <span className="text-xs">Rendering {domain} inside isolated sandbox...</span>
         </div>
       )}
 
-      {/* Strictly isolated opaque sandbox iframe: NO allow-same-origin, NO allow-scripts */}
+      {/* Opaque null-origin sandbox: allow-scripts ONLY allows our server-nonced 1-line URL-sync bridge;
+          NO allow-same-origin so the frame has zero access to GEO SPACE storage, cookies, or PINs. */}
       <iframe
-        key={effectiveKey}
+        ref={iframeRef}
+        key={iframeKey}
         src={proxySrc}
         title={`Sandbox proxy preview of ${domain}`}
-        sandbox="allow-popups allow-popups-to-escape-sandbox"
+        sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
         referrerPolicy="no-referrer"
         onLoad={() => setIframeLoaded(true)}
         className="flex-1 w-full bg-white border-0"

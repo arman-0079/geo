@@ -34,6 +34,7 @@ import { coordinatesSchema, extractDomain, validateHttpsUrl } from '../../lib/va
 import { AddAppModal } from '../apps/AddAppModal';
 import { DualCloneDialog } from '../apps/DualCloneDialog';
 import { PinDialog } from '../security/PinDialog';
+import { IpRegionBadge } from '../region/IpRegionBadge';
 
 const MapPreview = React.lazy(() => import('../region/MapPreview'));
 
@@ -746,6 +747,12 @@ export function SpaceDetailPage() {
                       No VPN config assigned to this Space yet. Import a WireGuard (.conf) or OpenVPN (.ovpn) config or generate a country starter template in VPN & Network.
                     </p>
                   )}
+
+                  <IpRegionBadge
+                    space={space}
+                    variant="panel"
+                    onOpenVpnSettings={() => navigate('network')}
+                  />
 
                   <button
                     type="button"

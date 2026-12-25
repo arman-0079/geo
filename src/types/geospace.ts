@@ -29,6 +29,7 @@ export type AppCategory =
 
 export type PageRoute =
   | 'overview'
+  | 'browser'
   | 'spaces'
   | 'space-detail'
   | 'apps'
