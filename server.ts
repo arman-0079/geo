@@ -789,6 +789,20 @@ async function startServer() {
     }
   });
 
+  // Ensure unknown /api routes always respond with JSON rather than SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: express.NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      const message = err instanceof Error ? err.message : 'Unexpected server error.';
+      res.status(500).json({ error: message });
+      return;
+    }
+    next(err);
+  });
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { buildYouTubeEmbedUrl } from '../../lib/embedAdapter';
 import { extractDomain } from '../../lib/validation';
+import { fetchJsonSafely } from '../../lib/browserApi';
 
 type ReaderBlock =
   | { type: 'heading'; level: number; text: string }
@@ -58,6 +59,7 @@ export function ReaderBrowserView({
   const [data, setData] = useState<ReaderResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [backendUnavailable, setBackendUnavailable] = useState(false);
   const [playingYtId, setPlayingYtId] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -67,16 +69,18 @@ export function ReaderBrowserView({
     const run = async () => {
       setLoading(true);
       setError(null);
+      setBackendUnavailable(false);
       try {
         const params = new URLSearchParams({ url, hl: locale });
-        const res = await fetch(`/api/browser/reader?${params.toString()}`, {
-          signal: controller.signal,
-        });
-        const json = (await res.json()) as ReaderResponse;
-        if (!res.ok) {
-          throw new Error(json.error || 'Could not load sandboxed preview for this website.');
+        const result = await fetchJsonSafely<ReaderResponse>(
+          `/api/browser/reader?${params.toString()}`,
+          controller.signal
+        );
+        if (!result.ok) {
+          setBackendUnavailable(result.backendUnavailable);
+          throw new Error(result.error || 'Could not load sandboxed preview for this website.');
         }
-        setData(json);
+        setData(result.data);
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
         setError(err instanceof Error ? err.message : 'Unable to fetch this page.');
@@ -104,11 +108,25 @@ export function ReaderBrowserView({
       <div className="flex-1 flex items-center justify-center p-6">
         <div className="max-w-md w-full gs-surface rounded-2xl p-6 text-center space-y-3">
           <AlertCircle className="w-8 h-8 text-[var(--accent-amber)] mx-auto" />
-          <h3 className="font-display text-base font-semibold">Sandbox preview unavailable</h3>
+          <h3 className="font-display text-base font-semibold">
+            {backendUnavailable ? 'Preview backend unavailable on this URL' : 'Sandbox preview unavailable'}
+          </h3>
           <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-            {error || 'This site could not be read automatically. It may require JavaScript, login cookies, or bot verification.'}
+            {backendUnavailable
+              ? 'Reader Mode needs the app server running. You can still try loading the live frame directly or open the full site in a new tab.'
+              : error || 'This site could not be read automatically. It may require JavaScript, login cookies, or bot verification.'}
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+            {onTryDirectEmbed && (
+              <button
+                type="button"
+                onClick={onTryDirectEmbed}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--bg-secondary)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
+              >
+                <Globe className="w-3.5 h-3.5" />
+                Try Live Frame
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setReloadKey((k) => k + 1)}

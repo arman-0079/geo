@@ -25,6 +25,7 @@ import { ACCENT_META, getAppIcon, getSpaceIcon } from '../../lib/visuals';
 import { LiveClock } from '../ui/LiveClock';
 import { extractDomain, isDuplicateAppUrl, validateHttpsUrl } from '../../lib/validation';
 import { resolveOfficialEmbed } from '../../lib/embedAdapter';
+import { fetchJsonSafely } from '../../lib/browserApi';
 import { DualCloneDialog } from './DualCloneDialog';
 import { YouTubeRegionBrowser } from './YouTubeRegionBrowser';
 import { ReaderBrowserView } from './ReaderBrowserView';
@@ -114,21 +115,25 @@ export function ImmersiveAppWindow() {
       setViewMode('probing');
       setProbeReason(null);
       try {
-        const res = await fetch(
+        const result = await fetchJsonSafely<ProbeResult>(
           `/api/browser/probe?url=${encodeURIComponent(check.normalizedUrl!)}`,
-          { signal: controller.signal }
+          controller.signal
         );
-        const data = (await res.json()) as ProbeResult;
-        if (!res.ok) {
-          setProbeReason(data.error || 'Could not inspect framing policy; opening safe Reader preview.');
+        if (!result.ok) {
+          if (result.backendUnavailable) {
+            setProbeReason(null);
+            setViewMode('card');
+            return;
+          }
+          setProbeReason(result.error || 'Could not inspect framing policy; opening safe Reader preview.');
           setViewMode('reader');
           return;
         }
-        if (data.frameable) {
+        if (result.data.frameable) {
           setProbeReason(null);
           setViewMode('iframe');
         } else {
-          setProbeReason(data.blockReason || 'Site blocks embedded frames.');
+          setProbeReason(result.data.blockReason || 'Site blocks embedded frames.');
           setViewMode('reader');
         }
       } catch (err) {

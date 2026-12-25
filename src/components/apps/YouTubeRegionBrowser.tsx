@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { Space } from '../../types/geospace';
 import { buildYouTubeEmbedUrl } from '../../lib/embedAdapter';
+import { extractYouTubeIdFromInput, fetchJsonSafely } from '../../lib/browserApi';
 
 export interface YouTubeVideoItem {
   videoId: string;
@@ -44,6 +45,9 @@ export function YouTubeRegionBrowser({
   const [videos, setVideos] = useState<YouTubeVideoItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [backendUnavailable, setBackendUnavailable] = useState(false);
+  const [directInput, setDirectInput] = useState('');
+  const [directError, setDirectError] = useState<string | null>(null);
   const [playingVideo, setPlayingVideo] = useState<{ videoId: string; title: string } | null>(
     initialVideoId ? { videoId: initialVideoId, title: 'YouTube Video' } : null
   );
@@ -65,18 +69,22 @@ export function YouTubeRegionBrowser({
     async (query: string, signal?: AbortSignal) => {
       setLoading(true);
       setError(null);
+      setBackendUnavailable(false);
       try {
         const params = new URLSearchParams({
           q: query,
           gl: space.isoCode,
           hl: space.locale,
         });
-        const res = await fetch(`/api/browser/youtube-search?${params.toString()}`, { signal });
-        const data = (await res.json()) as { videos?: YouTubeVideoItem[]; error?: string };
-        if (!res.ok) {
-          throw new Error(data.error || 'Could not load YouTube videos.');
+        const result = await fetchJsonSafely<{ videos?: YouTubeVideoItem[]; error?: string }>(
+          `/api/browser/youtube-search?${params.toString()}`,
+          signal
+        );
+        if (!result.ok) {
+          setBackendUnavailable(result.backendUnavailable);
+          throw new Error(result.error || 'Could not load YouTube videos.');
         }
-        setVideos(data.videos || []);
+        setVideos(result.data.videos || []);
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
         setError(err instanceof Error ? err.message : 'Unable to reach YouTube search right now.');
@@ -95,14 +103,32 @@ export function YouTubeRegionBrowser({
 
   const handleSearch = (e: FormEvent) => {
     e.preventDefault();
-    setPlayingVideo(null);
     const trimmed = queryInput.trim();
+    const directId = extractYouTubeIdFromInput(trimmed);
+    if (directId) {
+      setPlayingVideo({ videoId: directId, title: 'YouTube Video' });
+      onUrlChange?.(`https://www.youtube.com/watch?v=${directId}`);
+      return;
+    }
+    setPlayingVideo(null);
     setActiveQuery(trimmed);
     onUrlChange?.(
       trimmed
         ? `https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}`
         : 'https://www.youtube.com/'
     );
+  };
+
+  const handleDirectPlay = (e: FormEvent) => {
+    e.preventDefault();
+    setDirectError(null);
+    const id = extractYouTubeIdFromInput(directInput);
+    if (!id) {
+      setDirectError('Paste a valid YouTube video URL (youtube.com/watch?v=..., youtu.be/...) or 11-character video ID.');
+      return;
+    }
+    setPlayingVideo({ videoId: id, title: 'YouTube Video' });
+    onUrlChange?.(`https://www.youtube.com/watch?v=${id}`);
   };
 
   const handleQuickTopic = (topic: string) => {
@@ -232,23 +258,52 @@ export function YouTubeRegionBrowser({
               <span className="text-xs">Loading YouTube videos for {space.countryName}...</span>
             </div>
           ) : error ? (
-            <div className="max-w-md mx-auto gs-surface rounded-2xl p-6 text-center space-y-3 my-8">
-              <p className="text-sm font-medium text-[var(--text-primary)]">Could not load video feed</p>
-              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{error}</p>
+            <div className="max-w-lg mx-auto gs-surface rounded-2xl p-6 text-center space-y-4 my-8">
+              <div className="space-y-1.5">
+                <p className="text-sm font-semibold text-[var(--text-primary)]">
+                  {backendUnavailable ? 'Direct YouTube Player Ready' : 'Could not load video feed'}
+                </p>
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                  {backendUnavailable
+                    ? 'Live search needs the app backend server. Paste any YouTube video URL or video ID below to watch it immediately inside this Space.'
+                    : error}
+                </p>
+              </div>
+              <form onSubmit={handleDirectPlay} className="flex flex-col sm:flex-row gap-2 text-left">
+                <input
+                  type="text"
+                  value={directInput}
+                  onChange={(e) => {
+                    setDirectInput(e.target.value);
+                    if (directError) setDirectError(null);
+                  }}
+                  placeholder="https://www.youtube.com/watch?v=... or video ID"
+                  className="flex-1 gs-input rounded-lg px-3 py-2 text-xs font-mono"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-lg text-xs font-medium bg-[var(--accent-rose)] text-white hover:opacity-90 whitespace-nowrap"
+                >
+                  Play Video
+                </button>
+              </form>
+              {directError && (
+                <p className="text-[11px] text-[var(--accent-rose)]">{directError}</p>
+              )}
               <div className="flex items-center justify-center gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => void fetchVideos(activeQuery)}
-                  className="px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--accent-blue)] text-white"
+                  className="px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--bg-secondary)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
                 >
-                  Try again
+                  Retry search
                 </button>
                 <a
                   href="https://www.youtube.com/"
                   target="_blank"
                   rel="noopener noreferrer"
                   onClick={() => onExternalLaunch('https://www.youtube.com/')}
-                  className="px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--bg-secondary)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
+                  className="px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--accent-blue)] text-white"
                 >
                   Open YouTube
                 </a>
