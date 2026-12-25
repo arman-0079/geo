@@ -1,16 +1,22 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   BookmarkPlus,
+  BookOpen,
   Check,
   Copy,
   ExternalLink,
   Globe,
   Layers,
+  Loader2,
   MapPin,
   Maximize2,
   Minimize2,
   Minus,
+  RefreshCw,
   ShieldAlert,
+  Tv,
   Wifi,
   X,
 } from 'lucide-react';
@@ -18,7 +24,20 @@ import { useGeoStore } from '../../stores/useGeoStore';
 import { ACCENT_META, getAppIcon, getSpaceIcon } from '../../lib/visuals';
 import { LiveClock } from '../ui/LiveClock';
 import { extractDomain, isDuplicateAppUrl, validateHttpsUrl } from '../../lib/validation';
+import { resolveOfficialEmbed } from '../../lib/embedAdapter';
 import { DualCloneDialog } from './DualCloneDialog';
+import { YouTubeRegionBrowser } from './YouTubeRegionBrowser';
+import { ReaderBrowserView } from './ReaderBrowserView';
+
+type BrowserViewMode = 'probing' | 'embed' | 'youtube' | 'iframe' | 'reader' | 'card';
+
+interface ProbeResult {
+  frameable: boolean;
+  blockReason: string | null;
+  status?: number;
+  finalUrl?: string;
+  error?: string;
+}
 
 export function ImmersiveAppWindow() {
   const activeWindow = useGeoStore((s) => s.activeWindow);
@@ -37,24 +56,91 @@ export function ImmersiveAppWindow() {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [attemptEmbed, setAttemptEmbed] = useState(false);
-  const [embedBlockedNotice, setEmbedBlockedNotice] = useState(false);
   const [copied, setCopied] = useState(false);
   const [cloneModalOpen, setCloneModalOpen] = useState(false);
+
+  // Virtual browser navigation & history state
+  const [history, setHistory] = useState<string[]>([]);
+  const [historyIndex, setHistoryIndex] = useState(-1);
+  const [currentUrl, setCurrentUrl] = useState('');
   const [addressDraft, setAddressDraft] = useState('');
   const [addressError, setAddressError] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<BrowserViewMode>('probing');
+  const [probeReason, setProbeReason] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   const space = activeWindow ? spaces.find((s) => s.id === activeWindow.spaceId) : undefined;
   const app = activeWindow?.appId ? apps.find((a) => a.id === activeWindow.appId) : undefined;
   const slot = activeWindow?.slotId ? appSlots.find((sl) => sl.id === activeWindow.slotId) : undefined;
-  const targetUrl = slot?.customUrlOverride || app?.url || activeWindow?.customUrl || '';
+  const storeTargetUrl = slot?.customUrlOverride || app?.url || activeWindow?.customUrl || '';
 
+  const embedInfo = currentUrl ? resolveOfficialEmbed(currentUrl) : { kind: 'direct' as const };
+
+  // Synchronize whenever the store opens a new app/slot/custom URL
   useEffect(() => {
-    setAttemptEmbed(Boolean(activeWindow?.autoEmbed));
-    setEmbedBlockedNotice(false);
-    setAddressDraft(targetUrl);
+    if (!storeTargetUrl) return;
+    setCurrentUrl(storeTargetUrl);
+    setAddressDraft(storeTargetUrl);
     setAddressError(null);
-  }, [activeWindow?.spaceId, activeWindow?.appId, activeWindow?.slotId, activeWindow?.customUrl, activeWindow?.autoEmbed, targetUrl]);
+    setHistory([storeTargetUrl]);
+    setHistoryIndex(0);
+    setReloadNonce((n) => n + 1);
+  }, [storeTargetUrl, activeWindow?.appId, activeWindow?.slotId, activeWindow?.customUrl]);
+
+  // Automatically pick the best working sandbox mode for the current URL
+  useEffect(() => {
+    if (!currentUrl || !activeWindow) return;
+    const check = validateHttpsUrl(currentUrl);
+    if (!check.valid || !check.normalizedUrl) {
+      setViewMode('card');
+      return;
+    }
+
+    const resolved = resolveOfficialEmbed(check.normalizedUrl);
+    if (resolved.kind === 'youtube-browse') {
+      setProbeReason(null);
+      setViewMode('youtube');
+      return;
+    }
+    if (resolved.kind === 'embed' && resolved.embedUrl) {
+      setProbeReason(resolved.note || null);
+      setViewMode('embed');
+      return;
+    }
+
+    // For arbitrary websites, probe framing headers before deciding iframe vs safe Reader Mode
+    const controller = new AbortController();
+    const runProbe = async () => {
+      setViewMode('probing');
+      setProbeReason(null);
+      try {
+        const res = await fetch(
+          `/api/browser/probe?url=${encodeURIComponent(check.normalizedUrl!)}`,
+          { signal: controller.signal }
+        );
+        const data = (await res.json()) as ProbeResult;
+        if (!res.ok) {
+          setProbeReason(data.error || 'Could not inspect framing policy; opening safe Reader preview.');
+          setViewMode('reader');
+          return;
+        }
+        if (data.frameable) {
+          setProbeReason(null);
+          setViewMode('iframe');
+        } else {
+          setProbeReason(data.blockReason || 'Site blocks embedded frames.');
+          setViewMode('reader');
+        }
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return;
+        setProbeReason('Opening in Sandbox Reader Mode so the site stays viewable.');
+        setViewMode('reader');
+      }
+    };
+
+    void runProbe();
+    return () => controller.abort();
+  }, [currentUrl, reloadNonce, activeWindow?.spaceId]);
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -71,6 +157,27 @@ export function ImmersiveAppWindow() {
     return () => window.removeEventListener('keydown', onKey);
   }, [activeWindow, closeAppWindow, cloneModalOpen]);
 
+  const pushUrl = useCallback(
+    (nextUrl: string) => {
+      const check = validateHttpsUrl(nextUrl);
+      if (!check.valid || !check.normalizedUrl) {
+        setAddressError(check.error || 'Enter a valid HTTPS URL.');
+        return;
+      }
+      const normalized = check.normalizedUrl;
+      setAddressError(null);
+      setCurrentUrl(normalized);
+      setAddressDraft(normalized);
+      setHistory((prev) => {
+        const sliced = prev.slice(0, historyIndex + 1);
+        if (sliced[sliced.length - 1] === normalized) return sliced;
+        return [...sliced, normalized].slice(-40);
+      });
+      setHistoryIndex((idx) => Math.min(idx + 1, 39));
+    },
+    [historyIndex]
+  );
+
   if (!activeWindow || !space) return null;
 
   const spaceApps = apps
@@ -83,15 +190,43 @@ export function ImmersiveAppWindow() {
     ? vpnProfiles.find((v) => v.id === space.assignedVpnProfileId)
     : undefined;
 
+  const targetUrl = currentUrl || storeTargetUrl;
   const check = validateHttpsUrl(targetUrl);
   const safeUrl = check.valid && check.normalizedUrl ? check.normalizedUrl : null;
   const SpaceIcon = getSpaceIcon(space.icon);
   const AppIcon = app ? getAppIcon(app.icon) : Globe;
   const domain = extractDomain(targetUrl);
-  const displayTitle = app?.name ?? domain;
+  const displayTitle = app && targetUrl === storeTargetUrl ? app.name : domain;
   const alreadySavedInSpace = safeUrl
     ? isDuplicateAppUrl(spaceApps.map((a) => a.url), safeUrl)
     : true;
+
+  const canGoBack = historyIndex > 0;
+  const canGoForward = historyIndex >= 0 && historyIndex < history.length - 1;
+
+  const handleBack = () => {
+    if (!canGoBack) return;
+    const nextIdx = historyIndex - 1;
+    const url = history[nextIdx];
+    setHistoryIndex(nextIdx);
+    setCurrentUrl(url);
+    setAddressDraft(url);
+    setAddressError(null);
+  };
+
+  const handleForward = () => {
+    if (!canGoForward) return;
+    const nextIdx = historyIndex + 1;
+    const url = history[nextIdx];
+    setHistoryIndex(nextIdx);
+    setCurrentUrl(url);
+    setAddressDraft(url);
+    setAddressError(null);
+  };
+
+  const handleReload = () => {
+    setReloadNonce((n) => n + 1);
+  };
 
   const handleToggleFullscreen = async () => {
     try {
@@ -131,10 +266,18 @@ export function ImmersiveAppWindow() {
     closeAppWindow();
   };
 
-  const handleNavigateUrl = async (e: React.FormEvent) => {
+  const handleNavigateUrl = async (e: FormEvent) => {
     e.preventDefault();
     setAddressError(null);
     const trimmed = addressDraft.trim();
+    if (!trimmed) return;
+
+    // Allow bare search queries directly inside YouTube mode
+    if (viewMode === 'youtube' && !trimmed.includes('.') && !/^https?:\/\//i.test(trimmed)) {
+      pushUrl(`https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}`);
+      return;
+    }
+
     const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
     const res = validateHttpsUrl(candidate);
     if (!res.valid || !res.normalizedUrl) {
@@ -142,7 +285,8 @@ export function ImmersiveAppWindow() {
       return;
     }
     try {
-      await openCustomUrlWindow(space.id, res.normalizedUrl, attemptEmbed);
+      pushUrl(res.normalizedUrl);
+      await openCustomUrlWindow(space.id, res.normalizedUrl, true);
     } catch (err) {
       setAddressError(err instanceof Error ? err.message : 'Unable to open URL.');
     }
@@ -152,15 +296,30 @@ export function ImmersiveAppWindow() {
     if (!safeUrl || alreadySavedInSpace) return;
     await addAppToSpace({
       spaceId: space.id,
-      name: domain.split('.')[0] ? domain.split('.')[0].charAt(0).toUpperCase() + domain.split('.')[0].slice(1) : domain,
+      name: domain.split('.')[0]
+        ? domain.split('.')[0].charAt(0).toUpperCase() + domain.split('.')[0].slice(1)
+        : domain,
       url: safeUrl,
-      description: `Saved from ${space.name} browser window`,
+      description: `Saved from ${space.name} virtual browser`,
       category: 'Custom',
       icon: 'globe',
       accentColor: space.accentColor,
       pinnedToDock: false,
     });
     pushToast({ title: `Saved ${domain} to ${space.name}`, variant: 'success' });
+  };
+
+  const handleExternal = (url: string) => {
+    void recordExternalLaunch(space.id, app?.id, slot?.id, url);
+  };
+
+  const handleOpenYouTubeBrowser = () => {
+    setProbeReason(null);
+    if (embedInfo.kind === 'youtube-browse' || embedInfo.videoId) {
+      setViewMode('youtube');
+    } else {
+      pushUrl('https://www.youtube.com/');
+    }
   };
 
   return (
@@ -177,7 +336,6 @@ export function ImmersiveAppWindow() {
           <div className={`w-7 h-7 rounded-lg ${ACCENT_META[space.accentColor].bgSoft} ${ACCENT_META[space.accentColor].text} flex items-center justify-center shrink-0`}>
             <SpaceIcon className="w-3.5 h-3.5" />
           </div>
-          {/* Live region Space switcher */}
           <select
             value={space.id}
             onChange={(e) => switchActiveWindowSpace(e.target.value)}
@@ -243,7 +401,7 @@ export function ImmersiveAppWindow() {
           <button
             type="button"
             onClick={closeAppWindow}
-            aria-label="Close app window"
+            aria-label="Close virtual browser"
             className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--accent-rose)] hover:bg-[var(--bg-hover)]"
           >
             <X className="w-4 h-4" />
@@ -251,49 +409,119 @@ export function ImmersiveAppWindow() {
         </div>
       </div>
 
-      {/* Address Bar & Slot / VPN strip */}
+      {/* Browser Address Bar & Navigation Controls */}
       <div className="px-3 sm:px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-main)] flex flex-col lg:flex-row lg:items-center justify-between gap-2 shrink-0">
-        <form onSubmit={handleNavigateUrl} className="flex items-center gap-2 flex-1 min-w-0">
-          <div className="relative flex-1 min-w-0">
-            <Globe className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={addressDraft}
-              onChange={(e) => {
-                setAddressDraft(e.target.value);
-                if (addressError) setAddressError(null);
-              }}
-              placeholder="Enter any https:// website URL to open inside this Space..."
-              className="w-full gs-input rounded-lg pl-8 pr-3 py-1.5 text-xs font-mono"
-            />
+        <div className="flex items-center gap-1.5 flex-1 min-w-0">
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleBack}
+              disabled={!canGoBack}
+              aria-label="Back"
+              className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-30 disabled:pointer-events-none"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleForward}
+              disabled={!canGoForward}
+              aria-label="Forward"
+              className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-30 disabled:pointer-events-none"
+            >
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleReload}
+              aria-label="Reload page"
+              className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${viewMode === 'probing' ? 'animate-spin' : ''}`} />
+            </button>
           </div>
-          <button
-            type="submit"
-            className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent-blue)] text-white hover:opacity-90 whitespace-nowrap shrink-0"
-          >
-            Go
-          </button>
-        </form>
 
-        <div className="flex items-center gap-3 overflow-x-auto text-[11px] shrink-0">
-          {slotsForApp.length > 0 && (
-            <div className="flex items-center gap-1">
-              {slotsForApp.map((sl) => (
-                <button
-                  key={sl.id}
-                  type="button"
-                  onClick={() => app && void openAppWindow(space.id, app.id, sl.id, attemptEmbed)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                    sl.id === slot?.id
-                      ? 'bg-[var(--bg-surface)] border border-[var(--border-strong)] text-[var(--text-primary)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                  }`}
-                >
-                  {sl.label}
-                </button>
-              ))}
+          <form onSubmit={handleNavigateUrl} className="flex items-center gap-1.5 flex-1 min-w-0">
+            <div className="relative flex-1 min-w-0">
+              <Globe className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={addressDraft}
+                onChange={(e) => {
+                  setAddressDraft(e.target.value);
+                  if (addressError) setAddressError(null);
+                }}
+                placeholder="Enter any https:// website (e.g. youtube.com, wikipedia.org, github.com)..."
+                className="w-full gs-input rounded-lg pl-8 pr-3 py-1.5 text-xs font-mono"
+              />
             </div>
-          )}
+            <button
+              type="submit"
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent-blue)] text-white hover:opacity-90 whitespace-nowrap shrink-0"
+            >
+              Go
+            </button>
+          </form>
+        </div>
+
+        {/* Mode Switcher + VPN link */}
+        <div className="flex items-center gap-2 overflow-x-auto text-[11px] shrink-0">
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (embedInfo.kind === 'embed' && embedInfo.embedUrl) {
+                  setViewMode('embed');
+                } else if (embedInfo.kind === 'youtube-browse') {
+                  setViewMode('youtube');
+                } else {
+                  setViewMode('iframe');
+                }
+              }}
+              className={`px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
+                viewMode === 'embed' || viewMode === 'iframe' || viewMode === 'probing'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {embedInfo.kind === 'embed' ? embedInfo.platformName || 'Embed' : 'Live Frame'}
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenYouTubeBrowser}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
+                viewMode === 'youtube'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Tv className="w-3 h-3" />
+              YouTube
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('reader')}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
+                viewMode === 'reader'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <BookOpen className="w-3 h-3" />
+              Reader
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('card')}
+              className={`px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
+                viewMode === 'card'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Info
+            </button>
+          </div>
 
           <button
             type="button"
@@ -301,14 +529,12 @@ export function ImmersiveAppWindow() {
               closeAppWindow();
               navigate('network');
             }}
-            className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap shrink-0 pl-1"
             title="Manage VPN profiles for this region"
           >
             <Wifi className="w-3.5 h-3.5 text-[var(--accent-cyan)]" />
             <span>
-              {assignedVpn
-                ? `VPN: ${assignedVpn.name} (native app)`
-                : 'No VPN assigned'}
+              {assignedVpn ? `VPN: ${assignedVpn.name}` : 'No VPN'}
             </span>
           </button>
         </div>
@@ -321,16 +547,34 @@ export function ImmersiveAppWindow() {
       )}
 
       {/* Quick app pills when Space has saved apps */}
-      {spaceApps.length > 0 && (
+      {(spaceApps.length > 0 || slotsForApp.length > 1) && (
         <div className="px-3 sm:px-4 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-secondary)]/50 flex items-center gap-1.5 overflow-x-auto shrink-0">
+          {slotsForApp.length > 1 && (
+            <div className="flex items-center gap-1 pr-2 mr-1 border-r border-[var(--border-subtle)]">
+              {slotsForApp.map((sl) => (
+                <button
+                  key={sl.id}
+                  type="button"
+                  onClick={() => app && void openAppWindow(space.id, app.id, sl.id, true)}
+                  className={`px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                    sl.id === slot?.id
+                      ? 'bg-[var(--bg-surface)] border border-[var(--border-strong)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                  }`}
+                >
+                  {sl.label}
+                </button>
+              ))}
+            </div>
+          )}
           {spaceApps.slice(0, 8).map((item) => {
             const Icon = getAppIcon(item.icon);
-            const active = item.id === app?.id;
+            const active = item.id === app?.id && targetUrl === (slot?.customUrlOverride || item.url);
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => void openAppWindow(space.id, item.id, undefined, attemptEmbed)}
+                onClick={() => void openAppWindow(space.id, item.id, undefined, true)}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] whitespace-nowrap shrink-0 transition-colors ${
                   active
                     ? 'bg-[var(--bg-active)] text-[var(--accent-blue)] font-medium'
@@ -346,7 +590,7 @@ export function ImmersiveAppWindow() {
       )}
 
       {/* Body */}
-      <div className="flex-1 overflow-y-auto flex flex-col">
+      <div className="flex-1 overflow-hidden flex flex-col min-h-0">
         {!safeUrl ? (
           <div className="flex-1 flex items-center justify-center p-6">
             <div className="max-w-md w-full gs-surface rounded-2xl p-6 text-center space-y-3">
@@ -364,27 +608,87 @@ export function ImmersiveAppWindow() {
               </button>
             </div>
           </div>
-        ) : attemptEmbed ? (
-          <div className="flex-1 flex flex-col relative">
-            <div className="px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        ) : viewMode === 'probing' ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-[var(--text-secondary)]">
+            <Loader2 className="w-6 h-6 animate-spin text-[var(--accent-blue)]" />
+            <p className="text-xs">Checking sandbox compatibility for {domain}...</p>
+          </div>
+        ) : viewMode === 'youtube' ? (
+          <YouTubeRegionBrowser
+            space={space}
+            initialQuery={embedInfo.searchQuery || ''}
+            initialVideoId={embedInfo.videoId}
+            onExternalLaunch={handleExternal}
+            onUrlChange={(newUrl) => {
+              setAddressDraft(newUrl);
+            }}
+          />
+        ) : viewMode === 'embed' && embedInfo.embedUrl ? (
+          <div className="flex-1 flex flex-col min-h-0">
+            <div className="px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
               <span className="text-[var(--text-secondary)]">
-                {embedBlockedNotice
-                  ? `If ${domain} refuses to connect or stays blank, the site blocks embedded frames via X-Frame-Options or CSP.`
-                  : `Embedded preview inside ${space.flag} ${space.name} · Virtual GPS (${space.virtualGps.latitude.toFixed(2)}, ${space.virtualGps.longitude.toFixed(2)}) does not spoof the site's IP or GPS.`}
+                {embedInfo.note || `Loaded via official ${embedInfo.platformName} embed inside ${space.flag} ${space.name}.`}
+              </span>
+              <div className="flex items-center gap-3 shrink-0">
+                {embedInfo.platformName?.startsWith('YouTube') && (
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('youtube')}
+                    className="text-[var(--accent-cyan)] hover:underline whitespace-nowrap"
+                  >
+                    Browse more videos
+                  </button>
+                )}
+                <a
+                  href={safeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => handleExternal(safeUrl)}
+                  className="font-medium text-[var(--accent-blue)] hover:underline whitespace-nowrap"
+                >
+                  Open full site
+                </a>
+              </div>
+            </div>
+            <iframe
+              key={`${space.id}-${embedInfo.embedUrl}-${reloadNonce}`}
+              src={embedInfo.embedUrl}
+              title={displayTitle}
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-presentation"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+              allowFullScreen
+              referrerPolicy="strict-origin-when-cross-origin"
+              className="flex-1 w-full bg-black border-0"
+            />
+          </div>
+        ) : viewMode === 'reader' ? (
+          <ReaderBrowserView
+            url={safeUrl}
+            locale={space.locale}
+            autoSwitchedReason={probeReason}
+            onNavigate={pushUrl}
+            onExternalLaunch={handleExternal}
+            onTryDirectEmbed={() => setViewMode('iframe')}
+          />
+        ) : viewMode === 'iframe' ? (
+          <div className="flex-1 flex flex-col min-h-0">
+            <div className="px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+              <span className="text-[var(--text-secondary)]">
+                Live sandboxed frame inside {space.flag} {space.name}. If the page stays blank, switch to Reader mode or open in a new tab.
               </span>
               <div className="flex items-center gap-3 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setAttemptEmbed(false)}
-                  className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                  onClick={() => setViewMode('reader')}
+                  className="text-[var(--accent-cyan)] hover:underline whitespace-nowrap"
                 >
-                  Show launch card
+                  Switch to Reader
                 </button>
                 <a
                   href={safeUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={() => void recordExternalLaunch(space.id, app?.id, slot?.id, safeUrl)}
+                  onClick={() => handleExternal(safeUrl)}
                   className="font-medium text-[var(--accent-blue)] hover:underline whitespace-nowrap"
                 >
                   Open in new tab
@@ -392,18 +696,16 @@ export function ImmersiveAppWindow() {
               </div>
             </div>
             <iframe
-              key={`${space.id}-${safeUrl}`}
+              key={`${space.id}-${safeUrl}-${reloadNonce}`}
               src={safeUrl}
               title={displayTitle}
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-presentation"
               referrerPolicy="no-referrer"
-              className="flex-1 w-full bg-white"
-              onLoad={() => setEmbedBlockedNotice(true)}
-              onError={() => setEmbedBlockedNotice(true)}
+              className="flex-1 w-full bg-white border-0"
             />
           </div>
         ) : (
-          <div className="flex-1 flex items-center justify-center p-6">
+          <div className="flex-1 overflow-y-auto flex items-center justify-center p-6">
             <div className="max-w-xl w-full gs-surface rounded-2xl p-6 sm:p-8 space-y-5">
               <div className="flex items-center gap-4">
                 <div className={`w-12 h-12 rounded-2xl ${app ? ACCENT_META[app.accentColor].bgSoft : ACCENT_META[space.accentColor].bgSoft} ${app ? ACCENT_META[app.accentColor].text : ACCENT_META[space.accentColor].text} flex items-center justify-center shrink-0`}>
@@ -442,35 +744,36 @@ export function ImmersiveAppWindow() {
 
               <div className="p-4 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] space-y-2 leading-relaxed">
                 <p>
-                  <strong className="text-[var(--text-primary)]">Honest browser limits:</strong>{' '}
-                  Many websites ({domain}) block iframe embedding using <span className="font-mono">X-Frame-Options</span> or CSP headers. GEO SPACE&apos;s region, virtual GPS, and VPN profile tags do not automatically change your public IP address, browser geolocation API, or cookies for external sites.
+                  <strong className="text-[var(--text-primary)]">How the Sandboxed Virtual Browser works:</strong>{' '}
+                  YouTube, Vimeo, Spotify, CodePen, Figma, and SoundCloud open using their official embed players. Other websites are checked automatically—if a site blocks frames via <span className="font-mono">X-Frame-Options</span> or CSP, GEO SPACE opens it in safe <strong className="text-[var(--text-primary)]">Sandbox Reader Mode</strong> with clickable links and zero untrusted remote scripts.
                 </p>
                 <p>
-                  To browse a site from another country&apos;s IP, export and activate that region&apos;s WireGuard/OpenVPN config in your native VPN client first, then open the website below.
+                  Sites that require personal login cookies, 2FA, or DRM video should be opened in a new tab. Space region tags and virtual GPS do not change your device&apos;s public IP address unless you connect a native VPN client.
                 </p>
               </div>
-
-              {slot?.notes && (
-                <div className="text-xs text-[var(--text-secondary)]">
-                  <span className="text-[var(--text-muted)]">Slot note: </span>
-                  {slot.notes}
-                </div>
-              )}
 
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 <button
                   type="button"
-                  onClick={() => setAttemptEmbed(true)}
+                  onClick={() => setViewMode('reader')}
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-medium bg-[var(--accent-blue)] text-white hover:opacity-90 transition-opacity"
                 >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  Open in Reader Mode
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('iframe')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg text-xs font-medium bg-[var(--bg-secondary)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"
+                >
                   <Globe className="w-3.5 h-3.5" />
-                  Open Inside Window
+                  Try Live Frame
                 </button>
                 <a
                   href={safeUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={() => void recordExternalLaunch(space.id, app?.id, slot?.id, safeUrl)}
+                  onClick={() => handleExternal(safeUrl)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg text-xs font-medium bg-[var(--bg-secondary)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
@@ -484,19 +787,6 @@ export function ImmersiveAppWindow() {
                   {copied ? <Check className="w-3.5 h-3.5 text-[var(--accent-emerald)]" /> : <Copy className="w-3.5 h-3.5" />}
                   {copied ? 'Copied URL' : 'Copy URL'}
                 </button>
-              </div>
-
-              <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between">
-                <button
-                  type="button"
-                  onClick={handleMinimize}
-                  className="text-xs text-[var(--accent-blue)] hover:underline"
-                >
-                  Return to {space.name}
-                </button>
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  rel=&quot;noopener noreferrer&quot;
-                </span>
               </div>
             </div>
           </div>
