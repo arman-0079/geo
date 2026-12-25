@@ -1,0 +1,187 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Light Theme (designed explicitly, never inverted) */
+    --bg-main: #f4f6fa;
+    --bg-secondary: #eceff5;
+    --bg-surface: #ffffff;
+    --bg-glass: rgba(255, 255, 255, 0.78);
+    --bg-hover: rgba(15, 23, 42, 0.045);
+    --bg-active: rgba(67, 139, 255, 0.1);
+    --text-primary: #0f172a;
+    --text-secondary: #475569;
+    --text-muted: #64748b;
+    --border-subtle: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --accent-blue: #2563eb;
+    --accent-violet: #6d28d9;
+    --accent-emerald: #059669;
+    --accent-amber: #b45309;
+    --accent-cyan: #0e7490;
+    --accent-rose: #be123c;
+    --shadow-elevated: 0 10px 30px -12px rgba(15, 23, 42, 0.12);
+  }
+
+  .dark {
+    /* Dark Theme (primary) */
+    --bg-main: #080d17;
+    --bg-secondary: #0d1524;
+    --bg-surface: #121d2d;
+    --bg-glass: rgba(255, 255, 255, 0.045);
+    --bg-hover: rgba(255, 255, 255, 0.06);
+    --bg-active: rgba(67, 139, 255, 0.14);
+    --text-primary: #f3f6fc;
+    --text-secondary: #91a0b6;
+    --text-muted: #6f8099;
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --accent-blue: #438bff;
+    --accent-violet: #8067ff;
+    --accent-emerald: #23c98b;
+    --accent-amber: #f5b94c;
+    --accent-cyan: #38c9e8;
+    --accent-rose: #fb7185;
+    --shadow-elevated: 0 18px 42px -16px rgba(0, 0, 0, 0.6);
+  }
+
+  html {
+    font-family: var(--font-body);
+    background-color: var(--bg-main);
+    color: var(--text-primary);
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--bg-main);
+    color: var(--text-primary);
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.gs-canvas-bg {
+  background-color: var(--bg-main);
+  background-image:
+    radial-gradient(ellipse 65% 45% at 10% -5%, rgba(67, 139, 255, 0.09), transparent 70%),
+    radial-gradient(ellipse 55% 40% at 92% 0%, rgba(128, 103, 255, 0.07), transparent 68%);
+}
+
+html:not(.dark) .gs-canvas-bg {
+  background-image:
+    radial-gradient(ellipse 65% 45% at 10% -5%, rgba(37, 99, 235, 0.06), transparent 70%),
+    radial-gradient(ellipse 55% 40% at 92% 0%, rgba(109, 40, 217, 0.045), transparent 68%);
+}
+
+.gs-surface {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.gs-glass {
+  background-color: var(--bg-glass);
+  border: 1px solid var(--border-subtle);
+  backdrop-filter: blur(14px);
+}
+
+.gs-sidebar {
+  background-color: var(--bg-secondary);
+  border-right: 1px solid var(--border-subtle);
+}
+
+.gs-input {
+  background-color: var(--bg-main);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  transition: border-color 160ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.gs-input:focus {
+  outline: none;
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 3px rgba(67, 139, 255, 0.16);
+}
+
+.gs-input::placeholder {
+  color: var(--text-muted);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+/* Scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(145, 160, 182, 0.25);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(145, 160, 182, 0.4);
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+.reduce-motion *, .reduce-motion *::before, .reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+/* Subtle Leaflet container integration */
+.leaflet-container {
+  font-family: var(--font-body);
+  background: var(--bg-secondary);
+  z-index: 1;
+}
+
+.dark .leaflet-tile-pane {
+  filter: brightness(0.82) contrast(1.06) saturate(0.75) hue-rotate(188deg) invert(0.92);
+}
+
+.dark .leaflet-control-attribution {
+  background: rgba(8, 13, 23, 0.78) !important;
+  color: #91a0b6 !important;
+}
+
+.dark .leaflet-control-attribution a {
+  color: #38c9e8 !important;
+}

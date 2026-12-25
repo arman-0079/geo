@@ -1,0 +1,6 @@
+{
+  "name": "GEO SPACE",
+  "description": "Your Browser. Your Spaces. Your World. A client-first multi-space browser environment and workspace manager with regional profiles, dual app slots, VPN config parsing, and encrypted backups.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
