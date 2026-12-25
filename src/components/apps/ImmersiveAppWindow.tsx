@@ -16,6 +16,7 @@ import {
   Minus,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Tv,
   Wifi,
   X,
@@ -29,8 +30,9 @@ import { fetchJsonSafely } from '../../lib/browserApi';
 import { DualCloneDialog } from './DualCloneDialog';
 import { YouTubeRegionBrowser } from './YouTubeRegionBrowser';
 import { ReaderBrowserView } from './ReaderBrowserView';
+import { ProxyBrowserView } from './ProxyBrowserView';
 
-type BrowserViewMode = 'probing' | 'embed' | 'youtube' | 'iframe' | 'reader' | 'card';
+type BrowserViewMode = 'probing' | 'embed' | 'youtube' | 'iframe' | 'proxy' | 'reader' | 'card';
 
 interface ProbeResult {
   frameable: boolean;
@@ -125,8 +127,8 @@ export function ImmersiveAppWindow() {
             setViewMode('card');
             return;
           }
-          setProbeReason(result.error || 'Could not inspect framing policy; opening safe Reader preview.');
-          setViewMode('reader');
+          setProbeReason(result.error || 'Could not inspect framing policy; opening Sandbox Proxy.');
+          setViewMode('proxy');
           return;
         }
         if (result.data.frameable) {
@@ -134,12 +136,12 @@ export function ImmersiveAppWindow() {
           setViewMode('iframe');
         } else {
           setProbeReason(result.data.blockReason || 'Site blocks embedded frames.');
-          setViewMode('reader');
+          setViewMode('proxy');
         }
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
-        setProbeReason('Opening in Sandbox Reader Mode so the site stays viewable.');
-        setViewMode('reader');
+        setProbeReason('Opening in Sandbox Proxy so the site stays viewable.');
+        setViewMode('proxy');
       }
     };
 
@@ -493,6 +495,18 @@ export function ImmersiveAppWindow() {
             </button>
             <button
               type="button"
+              onClick={() => setViewMode('proxy')}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
+                viewMode === 'proxy'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <ShieldCheck className="w-3 h-3" />
+              Proxy
+            </button>
+            <button
+              type="button"
               onClick={handleOpenYouTubeBrowser}
               className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
                 viewMode === 'youtube'
@@ -666,6 +680,16 @@ export function ImmersiveAppWindow() {
               className="flex-1 w-full bg-black border-0"
             />
           </div>
+        ) : viewMode === 'proxy' ? (
+          <ProxyBrowserView
+            url={safeUrl}
+            locale={space.locale}
+            blockReason={probeReason}
+            reloadNonce={reloadNonce}
+            onSwitchToReader={() => setViewMode('reader')}
+            onSwitchToLiveFrame={() => setViewMode('iframe')}
+            onExternalLaunch={handleExternal}
+          />
         ) : viewMode === 'reader' ? (
           <ReaderBrowserView
             url={safeUrl}
@@ -679,15 +703,22 @@ export function ImmersiveAppWindow() {
           <div className="flex-1 flex flex-col min-h-0">
             <div className="px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
               <span className="text-[var(--text-secondary)]">
-                Live sandboxed frame inside {space.flag} {space.name}. If the page stays blank, switch to Reader mode or open in a new tab.
+                Live sandboxed frame inside {space.flag} {space.name}. If the page stays blank, switch to Proxy or Reader mode.
               </span>
               <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('proxy')}
+                  className="text-[var(--accent-emerald)] hover:underline whitespace-nowrap"
+                >
+                  Open in Proxy
+                </button>
                 <button
                   type="button"
                   onClick={() => setViewMode('reader')}
                   className="text-[var(--accent-cyan)] hover:underline whitespace-nowrap"
                 >
-                  Switch to Reader
+                  Reader
                 </button>
                 <a
                   href={safeUrl}
@@ -760,11 +791,19 @@ export function ImmersiveAppWindow() {
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 <button
                   type="button"
-                  onClick={() => setViewMode('reader')}
+                  onClick={() => setViewMode('proxy')}
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-medium bg-[var(--accent-blue)] text-white hover:opacity-90 transition-opacity"
                 >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Open in Sandbox Proxy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('reader')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg text-xs font-medium bg-[var(--bg-secondary)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"
+                >
                   <BookOpen className="w-3.5 h-3.5" />
-                  Open in Reader Mode
+                  Reader Mode
                 </button>
                 <button
                   type="button"

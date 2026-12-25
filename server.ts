@@ -789,6 +789,272 @@ async function startServer() {
     }
   });
 
+  // 4. Hardened Sandbox Proxy View (renders styled HTML in an isolated, script-free opaque sandbox)
+  function escapeHtmlText(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function applyProxyCspHeaders(res: Response) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline' https:; img-src https: data:; font-src https: data:; media-src https:; frame-src https://www.youtube-nocookie.com https://player.vimeo.com https://open.spotify.com https://www.dailymotion.com; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+    );
+  }
+
+  function renderSandboxNoticePage(title: string, message: string, externalUrl?: string): string {
+    const safeTitle = escapeHtmlText(title);
+    const safeMsg = escapeHtmlText(message);
+    const safeHref = externalUrl ? resolveSafeHttpsHref(externalUrl, externalUrl) : null;
+    const actionBtn = safeHref
+      ? `<a href="${escapeHtmlText(safeHref)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin-top:16px;padding:10px 18px;border-radius:10px;background:#438BFF;color:#fff;text-decoration:none;font-weight:600;font-size:13px;">Open Full Site</a>`
+      : '';
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${safeTitle}</title></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0D1524;color:#F3F6FC;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box;"><div style="max-width:460px;width:100%;background:#121D2D;border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:28px;text-align:center;"><h1 style="margin:0 0 10px;font-size:18px;font-weight:700;">${safeTitle}</h1><p style="margin:0;font-size:13px;line-height:1.6;color:#91A0B6;">${safeMsg}</p>${actionBtn}</div></body></html>`;
+  }
+
+  function rewriteSrcset(raw: string, baseUrl: string): string {
+    return raw
+      .split(',')
+      .map((entry) => {
+        const parts = entry.trim().split(/\s+/);
+        if (!parts[0]) return '';
+        const abs = resolveSafeHttpsHref(parts[0], baseUrl);
+        if (!abs) return '';
+        return parts.length > 1 ? `${abs} ${parts.slice(1).join(' ')}` : abs;
+      })
+      .filter(Boolean)
+      .join(', ');
+  }
+
+  function rewriteCssUrls(css: string, baseUrl: string): string {
+    return css
+      .replace(/@import\s+(?:url\()?['"]?([^'")]+)['"]?\)?[^;]*;/gi, (_m, raw: string) => {
+        const abs = resolveSafeHttpsHref(raw, baseUrl);
+        return abs ? `@import url("${abs}");` : '';
+      })
+      .replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (full, _q: string, raw: string) => {
+        const trimmed = raw.trim();
+        if (trimmed.toLowerCase().startsWith('data:')) return full;
+        const abs = resolveSafeHttpsHref(trimmed, baseUrl);
+        return abs ? `url("${abs}")` : 'none';
+      });
+  }
+
+  function stripInlineEventHandlers(attrs: string): string {
+    return attrs
+      .replace(/\s+on[a-z0-9_-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '')
+      .replace(/\s+srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '')
+      .replace(/\s+integrity\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '')
+      .replace(/\s+crossorigin(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?/gi, '');
+  }
+
+  function rewriteProxyHtml(html: string, finalUrl: string, hl: string): string {
+    const hasPasswordInput = /<input\b[^>]*\btype\s*=\s*(?:"password"|'password'|password)\b/i.test(html);
+
+    let out = html;
+    // Strip executable / risky container elements (linear-time helper)
+    for (const tag of ['script', 'object', 'embed', 'applet', 'template', 'noscript']) {
+      out = stripBlockTagContent(out, tag);
+    }
+
+    // Remove <base>, <meta http-equiv=...>, and CSP meta tags
+    out = out.replace(/<base\b[^>]*>/gi, '');
+    out = out.replace(/<meta\b[^>]*\bhttp-equiv\s*=[^>]*>/gi, '');
+
+    // Rewrite official video/audio iframes and strip unknown third-party iframes
+    out = out.replace(/<iframe\b([^>]{0,2000})>([\s\S]{0,200}?)<\/iframe>/gi, (_m, attrs: string) => {
+      const rawSrc = getAttr(attrs, 'src');
+      const resolved = resolveSafeHttpsHref(rawSrc, finalUrl);
+      if (!resolved) return '';
+      const ytId = extractYouTubeVideoId(resolved);
+      if (ytId) {
+        return `<iframe src="https://www.youtube-nocookie.com/embed/${escapeHtmlText(ytId)}?rel=0" style="width:100%;max-width:720px;aspect-ratio:16/9;border:0;border-radius:10px;" allowfullscreen></iframe>`;
+      }
+      if (/^https:\/\/(player\.vimeo\.com|open\.spotify\.com\/embed|www\.dailymotion\.com\/embed)\//i.test(resolved)) {
+        return `<iframe src="${escapeHtmlText(resolved)}" style="width:100%;max-width:720px;aspect-ratio:16/9;border:0;border-radius:10px;" allowfullscreen></iframe>`;
+      }
+      return '';
+    });
+
+    // Rewrite inline <style> blocks so relative CSS url(...) and @import resolve to HTTPS
+    out = out.replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_m, attrs: string, css: string) => {
+      return `<style${stripInlineEventHandlers(attrs)}>${rewriteCssUrls(css, finalUrl)}</style>`;
+    });
+
+    // Rewrite <link href="..."> (stylesheets, icons) to absolute HTTPS URLs
+    out = out.replace(/<link\b([^>]{0,2000})>/gi, (_m, attrs: string) => {
+      const rel = (getAttr(attrs, 'rel') || '').toLowerCase();
+      if (rel.includes('preconnect') || rel.includes('dns-prefetch') || rel.includes('preload') || rel.includes('modulepreload')) {
+        return '';
+      }
+      const href = resolveSafeHttpsHref(getAttr(attrs, 'href'), finalUrl);
+      if (!href) return '';
+      let cleaned = stripInlineEventHandlers(attrs);
+      cleaned = cleaned.replace(/\bhref\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, `href="${escapeHtmlText(href)}"`);
+      return `<link${cleaned}>`;
+    });
+
+    // Rewrite <img src/data-src/srcset> to absolute HTTPS URLs
+    out = out.replace(/<img\b([^>]{0,2500})>/gi, (_m, attrs: string) => {
+      let cleaned = stripInlineEventHandlers(attrs);
+      const rawSrc = getAttr(attrs, 'src') || getAttr(attrs, 'data-src');
+      const absSrc = rawSrc && rawSrc.trim().toLowerCase().startsWith('data:image/')
+        ? rawSrc.trim()
+        : resolveSafeHttpsHref(rawSrc, finalUrl);
+      if (absSrc) {
+        if (/\bsrc\s*=/i.test(cleaned)) {
+          cleaned = cleaned.replace(/\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, `src="${escapeHtmlText(absSrc)}"`);
+        } else {
+          cleaned += ` src="${escapeHtmlText(absSrc)}"`;
+        }
+      }
+      const rawSrcset = getAttr(attrs, 'srcset');
+      if (rawSrcset) {
+        const nextSrcset = rewriteSrcset(rawSrcset, finalUrl);
+        if (nextSrcset) {
+          cleaned = cleaned.replace(/\bsrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, `srcset="${escapeHtmlText(nextSrcset)}"`);
+        } else {
+          cleaned = cleaned.replace(/\bsrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, '');
+        }
+      }
+      return `<img${cleaned}>`;
+    });
+
+    // Rewrite <source src/srcset> and <video poster>
+    out = out.replace(/<source\b([^>]{0,2000})>/gi, (_m, attrs: string) => {
+      let cleaned = stripInlineEventHandlers(attrs);
+      const rawSrc = getAttr(attrs, 'src');
+      if (rawSrc) {
+        const abs = resolveSafeHttpsHref(rawSrc, finalUrl);
+        if (abs) {
+          cleaned = cleaned.replace(/\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, `src="${escapeHtmlText(abs)}"`);
+        }
+      }
+      const rawSrcset = getAttr(attrs, 'srcset');
+      if (rawSrcset) {
+        const nextSrcset = rewriteSrcset(rawSrcset, finalUrl);
+        if (nextSrcset) {
+          cleaned = cleaned.replace(/\bsrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, `srcset="${escapeHtmlText(nextSrcset)}"`);
+        } else {
+          cleaned = cleaned.replace(/\bsrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, '');
+        }
+      }
+      return `<source${cleaned}>`;
+    });
+
+    // Rewrite <a href="..."> so clicking links keeps browsing inside /api/browser/proxy
+    out = out.replace(/<a\b([^>]{0,2000})>/gi, (_m, attrs: string) => {
+      let cleaned = stripInlineEventHandlers(attrs);
+      const rawHref = getAttr(attrs, 'href');
+      if (!rawHref) return `<a${cleaned}>`;
+      if (rawHref.trim().startsWith('#')) return `<a${cleaned}>`;
+      const absHref = resolveSafeHttpsHref(rawHref, finalUrl);
+      if (!absHref) {
+        cleaned = cleaned.replace(/\bhref\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, '');
+        return `<a${cleaned}>`;
+      }
+      const proxied = `/api/browser/proxy?url=${encodeURIComponent(absHref)}&hl=${encodeURIComponent(hl)}`;
+      cleaned = cleaned
+        .replace(/\bhref\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, `href="${escapeHtmlText(proxied)}"`)
+        .replace(/\btarget\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '');
+      return `<a${cleaned}>`;
+    });
+
+    // Strip inline event handlers on remaining tags and rewrite inline style url(...)
+    out = out.replace(/<([a-z][a-z0-9-]*)\b([^>]{0,2500})>/gi, (full, tagName: string, attrs: string) => {
+      const lowerTag = tagName.toLowerCase();
+      if (lowerTag === 'a' || lowerTag === 'img' || lowerTag === 'link' || lowerTag === 'source' || lowerTag === 'iframe') {
+        return full;
+      }
+      let cleaned = stripInlineEventHandlers(attrs);
+      if (lowerTag === 'form') {
+        cleaned = cleaned
+          .replace(/\baction\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '')
+          .replace(/\bmethod\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '');
+      }
+      const styleVal = getAttr(cleaned, 'style');
+      if (styleVal && /url\(/i.test(styleVal)) {
+        const nextStyle = rewriteCssUrls(styleVal, finalUrl);
+        cleaned = cleaned.replace(/\bstyle\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, `style="${escapeHtmlText(nextStyle)}"`);
+      }
+      return `<${tagName}${cleaned}>`;
+    });
+
+    if (hasPasswordInput) {
+      const banner = `<div style="position:sticky;top:0;z-index:99999;background:#1e293b;color:#f8fafc;border-bottom:1px solid #334155;padding:10px 16px;font:12px/1.4 system-ui,-apple-system,sans-serif;text-align:center;">Sign-in forms are disabled inside the GEO SPACE sandbox proxy for your protection. Click <strong>Open Full Site</strong> above to sign in directly.</div>`;
+      if (/<body\b[^>]*>/i.test(out)) {
+        out = out.replace(/<body\b[^>]*>/i, (m) => `${m}${banner}`);
+      } else {
+        out = banner + out;
+      }
+    }
+
+    return out;
+  }
+
+  app.get('/api/browser/proxy', async (req, res) => {
+    if (!checkRateLimit(req, res)) return;
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const hl = safeHlParam(typeof req.query.hl === 'string' ? req.query.hl : undefined);
+
+    applyProxyCspHeaders(res);
+
+    if (!rawUrl) {
+      res.status(400).send(renderSandboxNoticePage('Missing URL', 'Provide an HTTPS website URL to preview in the sandbox proxy.'));
+      return;
+    }
+
+    // Direct official privacy-enhanced embed for YouTube video links
+    const ytId = extractYouTubeVideoId(rawUrl);
+    if (ytId) {
+      res.send(
+        `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>YouTube Player</title></head><body style="margin:0;background:#000;height:100vh;overflow:hidden;"><iframe src="https://www.youtube-nocookie.com/embed/${escapeHtmlText(ytId)}?rel=0" style="width:100%;height:100%;border:0;" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe></body></html>`
+      );
+      return;
+    }
+
+    try {
+      const { response, finalUrl } = await safeFetchHttps(rawUrl, {
+        method: 'GET',
+        acceptLanguage: parseAcceptLanguage(hl),
+      });
+
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
+        await response.body?.cancel().catch(() => {});
+        res.send(
+          renderSandboxNoticePage(
+            'Non-HTML resource',
+            `This destination returned "${contentType || 'binary content'}". Open it directly in a new tab to view or download it.`,
+            finalUrl
+          )
+        );
+        return;
+      }
+
+      const html = await readBodyWithLimit(response, MAX_HTML_BYTES);
+      const rewritten = rewriteProxyHtml(html, finalUrl, hl);
+      res.status(200).send(rewritten);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to load website inside the sandbox proxy.';
+      res.status(400).send(
+        renderSandboxNoticePage(
+          'Sandbox proxy could not load this page',
+          message,
+          resolveSafeHttpsHref(rawUrl, rawUrl) || undefined
+        )
+      );
+    }
+  });
+
   // Ensure unknown /api routes always respond with JSON rather than SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
